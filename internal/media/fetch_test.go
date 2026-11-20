@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -70,5 +71,48 @@ func TestFetchBlocksLocalAddresses(t *testing.T) {
 		if _, _, err := (Fetcher{}).Fetch(context.Background(), u, t.TempDir(), ""); err == nil {
 			t.Errorf("%s: expected refusal", u)
 		}
+	}
+}
+
+func TestDecodeBase64AndSaveUpload(t *testing.T) {
+	img := append(append([]byte{}, pngBytes...), make([]byte, 300<<10)...) // ~300 KB PNG-shaped payload
+	b64 := base64.StdEncoding.EncodeToString(img)
+	for name, in := range map[string]string{
+		"std":      b64,
+		"wrapped":  b64[:76] + "\n" + b64[76:],
+		"data url": "data:image/png;base64," + b64,
+		"urlsafe":  base64.RawURLEncoding.EncodeToString(img),
+	} {
+		got, _, err := DecodeBase64(in, MaxUploadBytes)
+		if err != nil || len(got) != len(img) {
+			t.Fatalf("%s: len %d err %v", name, len(got), err)
+		}
+	}
+	if _, m, _ := DecodeBase64("data:image/png;base64,"+b64, MaxUploadBytes); m != "image/png" {
+		t.Errorf("data url mime = %q", m)
+	}
+	if _, _, err := DecodeBase64(b64, 100<<10); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("oversize: %v", err)
+	}
+	if _, _, err := DecodeBase64("not base64!!", MaxUploadBytes); err == nil {
+		t.Error("garbage accepted")
+	}
+
+	root := t.TempDir()
+	for _, tc := range []struct{ filename, mime, want string }{
+		{"../../../etc/passwd.png", "", "passwd.png"},
+		{"..\\..\\evil.png", "", "evil.png"},
+		{".hidden.png", "", "hidden.png"},
+		{"", "", "file.png"},                 // sniffed
+		{"chart", "image/jpeg", "chart.jpg"}, // mime fills the extension
+	} {
+		p, cleanup, err := SaveUpload(img, root, tc.filename, tc.mime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Base(p) != tc.want || !strings.HasPrefix(p, root+string(filepath.Separator)) {
+			t.Errorf("%q -> %q", tc.filename, p)
+		}
+		cleanup()
 	}
 }

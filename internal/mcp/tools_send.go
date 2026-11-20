@@ -60,6 +60,8 @@ type sendFileArgs struct {
 	Recipient    string `json:"recipient"`
 	MediaPath    string `json:"media_path,omitempty"`
 	MediaURL     string `json:"media_url,omitempty"`
+	MediaBase64  string `json:"media_base64,omitempty"`
+	MimeType     string `json:"mime_type,omitempty"`
 	Filename     string `json:"filename,omitempty"`
 	Caption      string `json:"caption,omitempty"`
 	MarkChatRead bool   `json:"mark_chat_read,omitempty"`
@@ -68,11 +70,13 @@ type sendFileArgs struct {
 
 func (s *Server) registerSendFile() {
 	tool := mcp.NewTool("send_file",
-		mcp.WithDescription("Send a picture, video, document, or raw audio attachment via WhatsApp. Pass `media_url` (a public http(s) link the server downloads, up to 100 MB) or `media_path` (a file already on the server). The type follows the file extension or Content-Type: jpg/png/gif/webp send as photos, mp4/mov as videos, anything else as a document. The caption supports @-mentions like send_message. Reversible via delete_message (revoke). For voice notes use send_audio_message (which transcodes to ogg/opus); for plain text use send_message. Returns a JSON object `{Success, Message, ID}` where `ID` is the WhatsApp message ID on success."),
+		mcp.WithDescription("Send a picture, video, document, or raw audio attachment via WhatsApp. Pass exactly one source: `media_base64` (the file's bytes, base64, up to 16 MB decoded; use this for files you have locally), `media_url` (a public http(s) link the server downloads, up to 100 MB) or `media_path` (a file already on the server). The type follows the file name's extension, else the MIME type, else the content: jpg/png/gif/webp send as photos, mp4/mov as videos, anything else as a document. The caption supports @-mentions like send_message. Reversible via delete_message (revoke). For voice notes use send_audio_message (which transcodes to ogg/opus); for plain text use send_message. Returns a JSON object `{Success, Message, ID}` where `ID` is the WhatsApp message ID on success."),
 		mcp.WithString("recipient", mcp.Required(), mcp.Description(recipientDesc)),
-		mcp.WithString("media_url", mcp.Description("public http(s) URL of the file to send; use this unless the file is already on the server")),
+		mcp.WithString("media_base64", mcp.Description("file content as base64 (standard or URL-safe; a `data:<mime>;base64,` prefix is accepted); max 16 MB decoded. Set `filename` too, e.g. `chart.png`")),
+		mcp.WithString("media_url", mcp.Description("public http(s) URL of the file to send")),
 		mcp.WithString("media_path", mcp.Description("absolute path to a file on the server under the media root (`WHATSAPP_MCP_MEDIA_ROOT`); alternative to media_url")),
-		mcp.WithString("filename", mcp.Description("optional file name shown for documents (e.g. `report.pdf`); with media_url it also decides the type when the URL has no extension")),
+		mcp.WithString("filename", mcp.Description("file name, e.g. `photo.png` or `report.pdf`; its extension decides photo/video/document, and documents show it. Directories are stripped")),
+		mcp.WithString("mime_type", mcp.Description("optional MIME type (e.g. `image/png`) used when `filename` has no extension; otherwise the content is sniffed")),
 		mcp.WithString("caption", mcp.Description("optional caption for image/video/document submessages; ignored for raw audio")),
 		mcp.WithBoolean("mark_chat_read", mcp.DefaultBool(false), mcp.Description("if true, also ack recent incoming messages in the chat to clear the unread badge (defaults to false)")),
 		mcp.WithBoolean("view_once", mcp.DefaultBool(false), mcp.Description("if true, mark image/video/audio submessages as view-once; silently ignored for documents (defaults to false)")),
@@ -85,10 +89,32 @@ func (s *Server) registerSendFile() {
 		if a.Recipient == "" {
 			return mcp.NewToolResultError("recipient is required"), nil
 		}
-		if (a.MediaPath == "") == (a.MediaURL == "") {
-			return mcp.NewToolResultError("pass exactly one of media_url or media_path"), nil
+		sources := 0
+		for _, v := range []string{a.MediaPath, a.MediaURL, a.MediaBase64} {
+			if v != "" {
+				sources++
+			}
+		}
+		if sources != 1 {
+			return mcp.NewToolResultError("pass exactly one of media_base64, media_url or media_path"), nil
 		}
 		mediaPath := a.MediaPath
+		if a.MediaBase64 != "" {
+			data, dataMime, err := media.DecodeBase64(a.MediaBase64, media.MaxUploadBytes)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			mimeType := a.MimeType
+			if mimeType == "" {
+				mimeType = dataMime
+			}
+			p, cleanup, err := media.SaveUpload(data, s.client.MediaRoot(), a.Filename, mimeType)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			defer cleanup()
+			mediaPath = p
+		}
 		if a.MediaURL != "" {
 			p, cleanup, err := s.fetcher.Fetch(ctx, a.MediaURL, s.client.MediaRoot(), a.Filename)
 			if err != nil {
