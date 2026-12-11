@@ -20,15 +20,19 @@ import (
 )
 
 type fakePairingSession struct {
-	qrCh      <-chan whatsmeow.QRChannelItem
-	connected atomic.Bool
+	qrCh       <-chan whatsmeow.QRChannelItem
+	connected  atomic.Bool
+	connectCtx context.Context
+	dials      atomic.Int32
 }
 
 func (f *fakePairingSession) QRChannel(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 	return f.qrCh, nil
 }
 
-func (f *fakePairingSession) Connect(context.Context, client.ConnectOpts) error {
+func (f *fakePairingSession) Connect(ctx context.Context, _ client.ConnectOpts) error {
+	f.connectCtx = ctx
+	f.dials.Add(1)
 	f.connected.Store(true)
 	return nil
 }
@@ -151,8 +155,20 @@ func TestProductionDriverPairingSuccessHandoff(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("pairing success was not handed off")
 	}
-	if session.IsConnected() {
-		t.Fatal("pairing session remained connected after success handoff")
+	if !session.IsConnected() || session.connectCtx.Err() != nil {
+		t.Fatal("pairing handoff disconnected or cancelled the SDK session")
+	}
+	// Simulate the gap between the pairing transport and the SDK reconnect.
+	session.connected.Store(false)
+	if err := driver.Connect(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if session.dials.Load() != 1 {
+		t.Fatal("daemon dialled during the SDK reconnect")
+	}
+	driver.Disconnect()
+	if session.connectCtx.Err() == nil {
+		t.Fatal("shutdown left the adopted session context live")
 	}
 	select {
 	case <-expired:
@@ -164,6 +180,35 @@ func TestProductionDriverPairingSuccessHandoff(t *testing.T) {
 	driver.pairingMu.Unlock()
 	if active != nil {
 		t.Fatal("pairing attempt remained active after success handoff")
+	}
+}
+
+func TestProductionDriverPairingOwnershipFailureDisconnectsCandidate(t *testing.T) {
+	qrCh := make(chan whatsmeow.QRChannelItem, 1)
+	session := &fakePairingSession{qrCh: qrCh}
+	driver := &productionDriver{
+		newPairingSession: func() pairingSession { return session },
+		acceptPairing: func(context.Context, pairingSession) error {
+			return errors.New("fixture ownership failure")
+		},
+	}
+	succeeded, expired := make(chan struct{}), make(chan struct{})
+	if err := driver.StartPairing(context.Background(), nil, func() { close(succeeded) }, func() { close(expired) }); err != nil {
+		t.Fatalf("start pairing: %v", err)
+	}
+	qrCh <- whatsmeow.QRChannelItem{Event: "success"}
+	select {
+	case <-expired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ownership failure did not end pairing")
+	}
+	if session.IsConnected() || !driver.MCPUnavailable() {
+		t.Fatal("ownership failure left the candidate connected or MCP available")
+	}
+	select {
+	case <-succeeded:
+		t.Fatal("ownership failure also reported success")
+	default:
 	}
 }
 
@@ -228,10 +273,10 @@ func TestProductionDriverFailedDialCancelsQRReader(t *testing.T) {
 	cancel()
 	driver.Disconnect()
 	deadline := time.Now().Add(time.Second)
-	for countPairingQRReaders() < before+3 && time.Now().Before(deadline) {
+	for countPairingQRReaders() > before && time.Now().Before(deadline) {
 		runtime.Gosched()
 	}
-	if retained := countPairingQRReaders() - before; retained != 0 {
+	if retained := countPairingQRReaders() - before; retained > 0 {
 		t.Fatalf("failed pairing retained %d QR-reader goroutines", retained)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"regexp"
 
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -50,11 +52,11 @@ func resolveMentions(text string, lookup mentionLookup) (string, []string) {
 
 // mentionLookupFor builds the lookup for chat. For groups it fetches the
 // participant list once; failures degrade to phone-number mentions.
-func (c *Client) mentionLookupFor(ctx context.Context, chat types.JID, text string) mentionLookup {
-	if chat.Server != types.GroupServer || !mentionToken.MatchString(text) {
+func (c *Client) mentionLookupFor(ctx context.Context, wa *whatsmeow.Client, chat types.JID, text string) mentionLookup {
+	if wa == nil || chat.Server != types.GroupServer || !mentionToken.MatchString(text) {
 		return nil
 	}
-	info, err := c.wa.GetGroupInfo(ctx, chat)
+	info, err := wa.GetGroupInfo(ctx, chat)
 	if err != nil {
 		c.log.Warnf("Mentions: group info for %s unavailable, tagging by phone number: %v", c.redactor.JID(chat.String()), err)
 		return nil
@@ -77,9 +79,9 @@ func (c *Client) mentionLookupFor(ctx context.Context, chat types.JID, text stri
 		if j, ok := byDigits[digits]; ok {
 			return j, true
 		}
-		if lidGroup && c.wa.Store != nil && c.wa.Store.LIDs != nil {
+		if lidGroup && wa.Store != nil && wa.Store.LIDs != nil {
 			pn := types.JID{User: digits, Server: types.DefaultUserServer}
-			if lid, err := c.wa.Store.LIDs.GetLIDForPN(ctx, pn); err == nil && !lid.IsEmpty() {
+			if lid, err := wa.Store.LIDs.GetLIDForPN(ctx, pn); err == nil && !lid.IsEmpty() {
 				return lid, true
 			}
 		}
@@ -87,7 +89,31 @@ func (c *Client) mentionLookupFor(ctx context.Context, chat types.JID, text stri
 	}
 }
 
-// applyMentions resolves mentions in text for chat; see resolveMentions.
+// applyMentions resolves mentions in text for chat with the current client;
+// see resolveMentions.
 func (c *Client) applyMentions(ctx context.Context, chat types.JID, text string) (string, []string) {
-	return resolveMentions(text, c.mentionLookupFor(ctx, chat, text))
+	return c.applyMentionsWith(ctx, c.waClient(), chat, text)
+}
+
+// applyMentionsWith is applyMentions for a specific client (the one a send
+// already holds).
+func (c *Client) applyMentionsWith(ctx context.Context, wa *whatsmeow.Client, chat types.JID, text string) (string, []string) {
+	return resolveMentions(text, c.mentionLookupFor(ctx, wa, chat, text))
+}
+
+// setMediaMentions tags mentioned on the caption of an image, video or
+// document message. Audio has no caption, so it is left alone.
+func setMediaMentions(msg *waProto.Message, mentioned []string) {
+	if len(mentioned) == 0 {
+		return
+	}
+	info := &waProto.ContextInfo{MentionedJID: mentioned}
+	switch {
+	case msg.ImageMessage != nil:
+		msg.ImageMessage.ContextInfo = info
+	case msg.VideoMessage != nil:
+		msg.VideoMessage.ContextInfo = info
+	case msg.DocumentMessage != nil:
+		msg.DocumentMessage.ContextInfo = info
+	}
 }

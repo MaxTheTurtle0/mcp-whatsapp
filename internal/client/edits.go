@@ -61,10 +61,10 @@ func (c *Client) messageChangeOf(ctx context.Context, m *waProto.Message, evt *e
 		return messageChange{}, false
 	}
 	// Decryption needs the editor's JID and the original's stored secret.
-	if evt.Info.Sender.IsEmpty() || c.wa == nil || c.wa.Store == nil || c.wa.Store.MsgSecrets == nil {
+	if evt.Info.Sender.IsEmpty() || c.waClient() == nil || c.waClient().Store == nil || c.waClient().Store.MsgSecrets == nil {
 		return messageChange{}, false
 	}
-	decrypted, err := c.wa.DecryptSecretEncryptedMessage(ctx, &events.Message{Info: evt.Info, Message: m})
+	decrypted, err := c.waClient().DecryptSecretEncryptedMessage(ctx, &events.Message{Info: evt.Info, Message: m})
 	if err != nil {
 		c.log.Warnf("Failed to decrypt edit of %s in %s: %v",
 			c.redactor.MsgID(enc.GetTargetMessageKey().GetID()), c.redactor.JID(evt.Info.Chat.String()), c.redactor.Err(err))
@@ -81,7 +81,7 @@ func (c *Client) messageChangeOf(ctx context.Context, m *waProto.Message, evt *e
 // (the normalised form of chat). It changes only a message the changer may
 // change (see changeAuthor); edits and revokes of messages that are not
 // cached are ignored, as the original's timestamp is unknown.
-func (c *Client) applyChange(ctx context.Context, chatJID string, chat types.JID, who changer, ch messageChange) {
+func (c *Client) applyChange(ctx context.Context, chatJID string, chat types.JID, who changer, ch messageChange) error {
 	kind := "edit"
 	if ch.revoke {
 		kind = "revoke"
@@ -91,7 +91,7 @@ func (c *Client) applyChange(ctx context.Context, chatJID string, chat types.JID
 	if !ok {
 		c.log.Warnf("Ignoring %s of %s in %s: it deletes another sender's message and does not come from a group admin",
 			kind, c.redactor.MsgID(id), c.redactor.JID(chatJID))
-		return
+		return nil
 	}
 
 	var (
@@ -104,7 +104,7 @@ func (c *Client) applyChange(ctx context.Context, chatJID string, chat types.JID
 		content, ok := editedText(ch.content)
 		if !ok {
 			c.log.Debugf("Ignoring edit of %s in %s: no text in the edited message", c.redactor.MsgID(id), c.redactor.JID(chatJID))
-			return
+			return nil
 		}
 		applied, err = c.store.ApplyEdit(ctx, chatJID, id, author, content, ch.at)
 	}
@@ -117,6 +117,7 @@ func (c *Client) applyChange(ctx context.Context, chatJID string, chat types.JID
 		c.log.Debugf("No cached message %s in %s for this %s (unknown, from someone else, revoked or edited later)",
 			c.redactor.MsgID(id), c.redactor.JID(chatJID), kind)
 	}
+	return err
 }
 
 // changeAuthor returns whose message ch may change, given who sent it.
@@ -169,8 +170,8 @@ func (c *Client) authorOf(rawJID string) store.Author {
 	if err != nil || jid.User == "" {
 		return store.Author{}
 	}
-	if c.wa != nil && c.wa.Store != nil {
-		if (c.wa.Store.ID != nil && jid.User == c.wa.Store.ID.User) || jid.User == c.wa.Store.LID.User {
+	if c.waClient() != nil && c.waClient().Store != nil {
+		if (c.waClient().Store.ID != nil && jid.User == c.waClient().Store.ID.User) || jid.User == c.waClient().Store.LID.User {
 			return store.Author{FromMe: true}
 		}
 	}
@@ -199,8 +200,8 @@ func (c *Client) senderUsers(jids ...types.JID) []string {
 // according to a live group-info lookup. A failed lookup counts as no.
 func (c *Client) isGroupAdmin(ctx context.Context, group types.JID, ids ...types.JID) bool {
 	lookup := c.groupInfo
-	if lookup == nil && c.wa != nil {
-		lookup = c.wa.GetGroupInfo
+	if lookup == nil && c.waClient() != nil {
+		lookup = c.waClient().GetGroupInfo
 	}
 	if lookup == nil {
 		return false

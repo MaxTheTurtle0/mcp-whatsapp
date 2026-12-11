@@ -327,6 +327,45 @@ func TestGetSenderName_AddressBook(t *testing.T) {
 	}
 }
 
+func TestGetSenderName_AddressBookWithBareSender(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	for _, sender := range []string{"919900000000", "919900000000:2", "919900000000:2@s.whatsapp.net"} {
+		if got := s.GetSenderName(ctx, sender); got != "Jane Smith Delhi" {
+			t.Fatalf("sender %q address-book name = %q, want Jane Smith Delhi", sender, got)
+		}
+	}
+}
+
+func TestRepairOwnNumberChatNames(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	if _, err := s.whatsmeowDB.Exec(`CREATE TABLE IF NOT EXISTS whatsmeow_device (jid TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.whatsmeowDB.Exec(`INSERT INTO whatsmeow_device (jid) VALUES ('447700000009:2@s.whatsapp.net')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreChat("447700000009@s.whatsapp.net", "447700000009:2@s.whatsapp.net", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreChat("919900000000@s.whatsapp.net", "447700000009:2@s.whatsapp.net", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RepairOwnNumberChatNames(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.FindChatName("447700000009@s.whatsapp.net"); got != "447700000009:2@s.whatsapp.net" {
+		t.Fatalf("notes-to-self chat changed: %q", got)
+	}
+	if got := s.FindChatName("919900000000@s.whatsapp.net"); got != "Jane Smith Delhi" {
+		t.Fatalf("corrupted direct chat name = %q, want Jane Smith Delhi", got)
+	}
+}
+
 func TestContactName_ResolvesLID(t *testing.T) {
 	s := openTestStore(t)
 
@@ -493,6 +532,66 @@ func TestGetMessageAtOrBefore(t *testing.T) {
 	}
 }
 
+func TestNormalizeStoredTimestampPrecision(t *testing.T) {
+	s := openTestStore(t)
+	_, err := s.db.Exec(
+		`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me)
+		 VALUES ('nano-1', '447700000001@s.whatsapp.net', '447700000002',
+		         'nanosecond test', '2026-11-19 11:55:04.123456789-03:00', 0)`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := normalizeStoredTimestampPrecision(s.db); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := s.db.QueryRow("SELECT CAST(timestamp AS TEXT) FROM messages WHERE id='nano-1'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw, ".123456789+00:00") {
+		t.Fatalf("normalized timestamp = %q, want nanosecond UTC precision", raw)
+	}
+}
+
+func TestListMessagesTimezoneOffsetBounds(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const chat = "447700000001@s.whatsapp.net"
+	if err := s.StoreChat(chat, "Alice", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me)
+		 VALUES ('offset-1', ?, '447700000002', 'offset test', '2026-11-19 11:55:04-03:00', 0)`,
+		chat,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := normalizeStoredTimestampPrecision(s.db); err != nil {
+		t.Fatal(err)
+	}
+
+	after := time.Date(2026, 11, 19, 14, 54, 0, 0, time.UTC)
+	before := time.Date(2026, 11, 19, 14, 56, 0, 0, time.UTC)
+	messages, err := s.ListMessages(ctx, ListMessagesParams{ChatJID: chat, After: after, Before: before, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].ID != "offset-1" {
+		t.Fatalf("timezone bounds returned %+v, want offset-1", messages)
+	}
+
+	id, _, _, err := s.GetMessageAtOrBefore(chat, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != "offset-1" {
+		t.Fatalf("history anchor = %q, want offset-1", id)
+	}
+}
+
 func TestGetMessageAtOrBefore_Inclusive(t *testing.T) {
 	s := openTestStore(t)
 
@@ -513,5 +612,30 @@ func TestGetMessageAtOrBefore_NothingThatFarBack(t *testing.T) {
 	_, _, _, err := s.GetMessageAtOrBefore("447700000001@s.whatsapp.net", mustTime(t, "2020-01-01 00:00:00"))
 	if !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected sql.ErrNoRows, got %v", err)
+	}
+}
+
+func TestMessageContextRespectsChatScope(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const chat = "447700000002@s.whatsapp.net"
+	if _, err := s.db.Exec("INSERT INTO messages (id, chat_jid, sender, timestamp, is_from_me, content) VALUES (?, ?, ?, ?, ?, ?)",
+		"a3", chat, "447700000002", utcTimestampText(mustTime(t, "2026-01-03 12:00:00")), false, "scoped target"); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, err := s.ListMessagesPage(ctx, ListMessagesParams{ChatJID: chat, Query: "scoped target", IncludeContext: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) == 0 {
+		t.Fatal("expected the scoped target")
+	}
+	for _, message := range messages {
+		if message.ChatJID != chat {
+			t.Fatalf("context includes chat %q, want %q", message.ChatJID, chat)
+		}
+	}
+	if _, err := s.GetMessageContext(ctx, "a3", 1, 1); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected an ambiguous message error, got %v", err)
 	}
 }

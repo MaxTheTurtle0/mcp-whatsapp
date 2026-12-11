@@ -153,6 +153,24 @@ func TestTranscribeAudio_DurationLimit(t *testing.T) {
 	}
 }
 
+// WhatsApp voice notes do not flag the last Ogg page as end of stream; they
+// must still be transcribed (and measured against the duration limit).
+func TestTranscribeAudio_VoiceNoteWithoutEndOfStream(t *testing.T) {
+	note := transcriptionOpus(2 * 48000)
+	note[47+5] = 0 // last page without the EOS flag, as WhatsApp sends it
+	c, calls := transcribeFixture(t, "audio", note)
+	if _, _, err := c.TranscribeAudio(context.Background(), trMsg, trJID, ""); err != nil || *calls != 1 {
+		t.Fatalf("err=%v backend calls=%d; a note without EOS must be transcribed", err, *calls)
+	}
+
+	long := transcriptionOpus(601 * 48000)
+	long[47+5] = 0
+	c, calls = transcribeFixture(t, "audio", long)
+	if _, _, err := c.TranscribeAudio(context.Background(), trMsg, trJID, ""); err == nil || !strings.Contains(err.Error(), "transcription limit") || *calls != 0 {
+		t.Fatalf("err=%v backend calls=%d; the duration limit must still apply without EOS", err, *calls)
+	}
+}
+
 func TestTranscribeAudio_MalformedOggNotUploaded(t *testing.T) {
 	c, calls := transcribeFixture(t, "audio", []byte("OggS"))
 	if _, _, err := c.TranscribeAudio(context.Background(), trMsg, trJID, ""); err == nil || *calls != 0 {
@@ -193,5 +211,28 @@ func TestTranscribeAudio_MissingTextIsNotCached(t *testing.T) {
 				t.Fatalf("failed response must be retried, backend calls=%d", requests.Load())
 			}
 		})
+	}
+}
+
+func TestTranscribeAudio_ResumedVoiceNoteDurationLimit(t *testing.T) {
+	note := transcriptionOpus(2 * 48000)
+	note[47+5] = 0
+	resume := append([]byte(nil), note[47:]...)
+	resume[5] = 2
+	binary.LittleEndian.PutUint64(resume[6:14], 0)
+	binary.LittleEndian.PutUint32(resume[18:22], 2)
+	last := append([]byte(nil), note[47:]...)
+	binary.LittleEndian.PutUint64(last[6:14], 2*48000)
+	binary.LittleEndian.PutUint32(last[18:22], 3)
+	note = append(append(note, resume...), last...)
+
+	c, calls := transcribeFixture(t, "audio", note)
+	c.transcribeCfg.MaxSeconds = 3
+	if _, _, err := c.TranscribeAudio(context.Background(), trMsg, trJID, ""); err == nil || !strings.Contains(err.Error(), "transcription limit") || *calls != 0 {
+		t.Fatalf("err=%v backend calls=%d; the total duration must be checked before upload", err, *calls)
+	}
+	c.transcribeCfg.MaxSeconds = 4
+	if _, _, err := c.TranscribeAudio(context.Background(), trMsg, trJID, ""); err != nil || *calls != 1 {
+		t.Fatalf("err=%v backend calls=%d; a resumed note at the limit must be transcribed", err, *calls)
 	}
 }

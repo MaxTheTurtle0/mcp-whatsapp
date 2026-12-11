@@ -21,10 +21,24 @@ CREATE TABLE IF NOT EXISTS messages (
     file_enc_sha256 BLOB,
     file_length INTEGER,
     poll_options_json TEXT,
+    poll_selection_limit INTEGER,
     edited_at TIMESTAMP,
     revoked_at TIMESTAMP,
+    quoted_message_id TEXT,
+    quoted_chat_jid TEXT,
+    quoted_sender_jid TEXT,
+    quoted_text TEXT,
+    deleted_for_me_at TIMESTAMP,
+    archive_private INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (id, chat_jid),
     FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_for_me (
+    message_id TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    deleted_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (message_id, chat_jid)
 );
 
 CREATE TABLE IF NOT EXISTS poll_votes (
@@ -33,6 +47,7 @@ CREATE TABLE IF NOT EXISTS poll_votes (
     voter_jid TEXT NOT NULL,
     selected_options_json TEXT NOT NULL,
     timestamp TIMESTAMP NOT NULL,
+    received_at TIMESTAMP,
     PRIMARY KEY (poll_message_id, poll_chat_jid, voter_jid)
 );
 

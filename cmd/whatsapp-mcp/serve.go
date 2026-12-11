@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/sealjay/mcp-whatsapp/internal/client"
@@ -20,6 +19,7 @@ import (
 	mcpsrv "github.com/sealjay/mcp-whatsapp/internal/mcp"
 	"github.com/sealjay/mcp-whatsapp/internal/security"
 	"github.com/sealjay/mcp-whatsapp/internal/store"
+	"github.com/sealjay/mcp-whatsapp/internal/transfer"
 )
 
 func runServe(storeDir string, redactor *security.Redactor, args []string) int {
@@ -47,9 +47,13 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	transferAddr := fs.String("transfer-addr", "", "enable a private transfer listener at this literal loopback address")
 	fs.StringVar(&addr, "addr", "", "HTTP bind address (default: 127.0.0.1:8765, env WHATSAPP_MCP_ADDR)")
 	fs.BoolVar(&allowRemote, "allow-remote", false, "allow binding to a non-loopback address")
 	fullHistoryFlag := registerFullHistory(fs)
+	archiveTypes := fs.String("archive-media", "", "archive selected incoming media: image,audio,video,document (default: off)")
+	archiveFileLimit := fs.Int64("archive-file-limit", client.DefaultArchiveFileLimit, "maximum archived file size in bytes")
+	archiveBudget := fs.Int64("archive-budget", client.DefaultArchiveBudget, "total archive budget in bytes")
 	fs.BoolVar(&readOnly, "read-only", readOnly, "exclude tools that send or mutate WhatsApp (env WHATSAPP_MCP_READ_ONLY)")
 	fs.BoolVar(&labelsEnabled, "enable-labels", labelsEnabled, "enable WhatsApp Business label sync and tools (env WHATSAPP_MCP_LABELS)")
 	if err := fs.Parse(args); err != nil {
@@ -58,6 +62,12 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 	fullHistory, fullHistoryErr := resolveFullHistory(fs, *fullHistoryFlag, os.Getenv)
 	if fullHistoryErr != nil {
 		fmt.Fprintf(os.Stderr, "serve: %v\n", fullHistoryErr)
+		return 2
+	}
+
+	archiveCfg, err := client.ParseMediaArchiveConfig(*archiveTypes, *archiveFileLimit, *archiveBudget)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "serve: %v\n", err)
 		return 2
 	}
 
@@ -79,9 +89,15 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 		}
 	}
 
+	transferToken := os.Getenv("WHATSAPP_MCP_TRANSFER_BACKEND_TOKEN")
+	if *transferAddr != "" && (!transfer.IsLoopbackLiteral(*transferAddr) || transferToken == "" ||
+		transferToken == authToken || transferToken == os.Getenv("WHATSAPP_MCP_TRANSFER_TOKEN")) {
+		fmt.Fprintln(os.Stderr, "serve: -transfer-addr requires a literal loopback address and a distinct WHATSAPP_MCP_TRANSFER_BACKEND_TOKEN")
+		return 2
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	var restartAfterPair atomic.Bool
 
 	lock, err := store.TryLock(storeDir)
 	if err != nil {
@@ -128,20 +144,23 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 		return 1
 	}
 
+	stopArchive, err := c.StartMediaArchive(ctx, archiveCfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "media archive: %v\n", err)
+		return 1
+	}
+	defer stopArchive()
+
 	drv := newProductionDriver(c)
 
 	// The daemon owns the pair cache, so build it first, then hand the cache
 	// to the MCP server (so pairing_status can surface the live QR), then
 	// mount the MCP HTTP handler back onto the daemon.
 	d, err := daemon.New(daemon.Config{
-		Addr:      addr,
-		Driver:    drv,
-		AuthToken: authToken,
-		OnPairSuccess: func() {
-			fmt.Fprintln(os.Stderr, "paired: exiting with status 3 so the service manager restarts serve with the new session")
-			restartAfterPair.Store(true)
-			cancel()
-		},
+		Addr:         addr,
+		Driver:       drv,
+		AuthToken:    authToken,
+		PublicOrigin: os.Getenv("WHATSAPP_MCP_PUBLIC_ORIGIN"),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "daemon.New: %v\n", err)
@@ -175,16 +194,46 @@ func runServe(storeDir string, redactor *security.Redactor, args []string) int {
 	}
 	d.SetMCPMount(mcpServer.AttachHTTP)
 
+	var transferErr <-chan error
+	if *transferAddr != "" {
+		staging, err := transfer.PrepareUploadStaging(allowedMediaRoot, absStore)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "private transfer staging: %v\n", err)
+			return 1
+		}
+		ln, err := net.Listen("tcp", *transferAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "private transfer listener: %v\n", err)
+			return 1
+		}
+		done := make(chan error, 1)
+		transferErr = done
+		handler := transfer.NewBackend(c, transferToken, staging, !readOnly)
+		go func() {
+			err := runTransferHTTP(ctx, ln, handler)
+			if err != nil {
+				cancel()
+			}
+			done <- err
+		}()
+		fmt.Fprintf(os.Stderr, "private transfer listener on http://%s\n", ln.Addr())
+	}
+
 	fmt.Fprintf(os.Stderr, "whatsapp-mcp listening on http://%s (MCP at /mcp, pairing at /pair)\n", addr)
 	if !c.IsLoggedIn() {
 		fmt.Fprintf(os.Stderr, "unpaired: open http://%s/pair to scan QR\n", addr)
 	}
-	if err := d.Run(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	runErr := d.Run(ctx)
+	cancel()
+	if transferErr != nil {
+		if err := <-transferErr; err != nil {
+			fmt.Fprintf(os.Stderr, "private transfer listener: %v\n", err)
+			return 1
+		}
+	}
+	if err := runErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "daemon: %v\n", err)
 		return 1
-	}
-	if restartAfterPair.Load() {
-		return 3
 	}
 	return 0
 }

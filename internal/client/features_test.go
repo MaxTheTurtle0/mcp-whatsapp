@@ -25,8 +25,9 @@ import (
 // slice and answered with the IDs SENT-1, SENT-2, ...
 func newOfflinePairedClient(t *testing.T, limiter *ratelimit.Limiter) (*Client, *[]sentMessage) {
 	t.Helper()
+	dir := t.TempDir()
 	container, err := sqlstore.New(context.Background(), "sqlite3",
-		"file:"+filepath.Join(t.TempDir(), "whatsapp.db")+"?_foreign_keys=on", waLog.Noop)
+		"file:"+filepath.Join(dir, "whatsapp.db")+"?_foreign_keys=on", waLog.Noop)
 	if err != nil {
 		t.Fatalf("sqlstore.New: %v", err)
 	}
@@ -39,7 +40,12 @@ func newOfflinePairedClient(t *testing.T, limiter *ratelimit.Limiter) (*Client, 
 	device.LIDs = container.LIDMap
 	device.Initialized = true
 
-	c := newClientWithStore(t, newTestStoreWithLIDMap(t, nil))
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	c := newClientWithStore(t, s)
 	c.wa = whatsmeow.NewClient(device, NewStderrLogger("test", "ERROR", false))
 	c.limiter = limiter
 	c.isConnected = func() bool { return true }
@@ -137,6 +143,8 @@ func TestSendReaction_GoesThroughRateLimiter(t *testing.T) {
 	c, sent := newOfflinePairedClient(t, ratelimit.New(ratelimit.DefaultConfig()))
 	ctx := context.Background()
 	const chat = "447700000001@s.whatsapp.net"
+	seedReactionMessage(t, c, "a1", chat, "447700000001", false)
+	seedReactionMessage(t, c, "a3", chat, "447700000001", false)
 
 	if err := c.SendReaction(ctx, chat, "a1", "", "👍"); err != nil {
 		t.Fatalf("first reaction: %v", err)
@@ -156,6 +164,7 @@ func TestSendReaction_GoesThroughRateLimiter(t *testing.T) {
 func TestSendReaction_AcceptsBarePhoneDigits(t *testing.T) {
 	c, sent := newOfflinePairedClient(t, nil)
 	ctx := context.Background()
+	seedReactionMessage(t, c, "a1", "447700000001@s.whatsapp.net", "447700000001", false)
 
 	if err := c.SendReaction(ctx, "447700000001", "a1", "", "👍"); err != nil {
 		t.Fatalf("direct-chat reaction: %v", err)
@@ -174,6 +183,174 @@ func TestSendReaction_AcceptsBarePhoneDigits(t *testing.T) {
 	group := (*sent)[1].msg.GetReactionMessage().GetKey()
 	if group.GetParticipant() != "447700900002@s.whatsapp.net" || group.GetID() != "g1" {
 		t.Errorf("group reaction key = {Participant %q, ID %q}, want {447700900002@s.whatsapp.net, g1}", group.GetParticipant(), group.GetID())
+	}
+}
+
+func TestSendReaction_UncachedTargetRequiresSender(t *testing.T) {
+	c, sent := newOfflinePairedClient(t, nil)
+	err := c.SendReaction(context.Background(), "447700000001", "uncached", "", "👍")
+	if err == nil || !strings.Contains(err.Error(), "pass sender_jid explicitly") {
+		t.Fatalf("SendReaction error = %v, want actionable cache-miss error", err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("sent %d reactions for an uncached target", len(*sent))
+	}
+	if err := c.SendReaction(context.Background(), "447700000001", "uncached", "447700000001", "👍"); err != nil {
+		t.Fatalf("SendReaction with explicit sender: %v", err)
+	}
+}
+
+func seedReactionMessage(t *testing.T, c *Client, id, chat, sender string, fromMe bool) {
+	t.Helper()
+	if err := c.store.StoreChat(chat, "test", time.Now().UTC()); err != nil {
+		t.Fatalf("seed chat: %v", err)
+	}
+	if err := c.store.StoreMessage(context.Background(), store.Message{
+		ID: id, ChatJID: chat, Sender: sender, Content: "target", Timestamp: time.Now().UTC(), IsFromMe: fromMe,
+	}, nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+}
+
+func TestSendReaction_InferredParticipantUsesGroupAddressingMode(t *testing.T) {
+	const (
+		pnGroup  = "120363025246125486@g.us"
+		lidGroup = "120363025246125487@g.us"
+		pn       = "447700900002"
+		lidUser  = "99887766"
+	)
+	c, sent := newOfflinePairedClient(t, nil)
+	seedReactionMessage(t, c, "pn-message", pnGroup, pn, false)
+	seedReactionMessage(t, c, "pn-unresolved-lid", pnGroup, lidUser, false)
+	seedReactionMessage(t, c, "lid-message", lidGroup, pn, false)
+	lid := types.NewJID(lidUser, types.HiddenUserServer)
+	c.wa.Store.LIDs = &fakeLIDStore{
+		byPN:  map[types.JID]types.JID{types.NewJID(pn, types.DefaultUserServer): lid},
+		byLID: map[types.JID]types.JID{lid: types.NewJID(pn, types.DefaultUserServer)},
+	}
+	c.groupInfo = func(_ context.Context, group types.JID) (*types.GroupInfo, error) {
+		mode := types.AddressingModePN
+		if group.String() == lidGroup {
+			mode = types.AddressingModeLID
+		}
+		return &types.GroupInfo{JID: group, AddressingMode: mode}, nil
+	}
+
+	for _, target := range []struct {
+		id, group string
+	}{
+		{"pn-message", pnGroup},
+		{"pn-unresolved-lid", pnGroup},
+		{"lid-message", lidGroup},
+	} {
+		if err := c.SendReaction(context.Background(), target.group, target.id, "", "👍"); err != nil {
+			t.Fatalf("%s: %v", target.id, err)
+		}
+	}
+	if len(*sent) != 3 {
+		t.Fatalf("sent %d reactions, want 3", len(*sent))
+	}
+	for i, target := range []struct {
+		group, participant string
+	}{
+		{pnGroup, pn + "@s.whatsapp.net"},
+		{pnGroup, pn + "@s.whatsapp.net"},
+		{lidGroup, lid.String()},
+	} {
+		message := (*sent)[i]
+		key := message.msg.GetReactionMessage().GetKey()
+		if message.to.String() != target.group || key.GetRemoteJID() != target.group ||
+			key.GetParticipant() != target.participant || key.GetFromMe() {
+			t.Errorf("reaction key = %+v sent to %s; want remote %s, participant %s, fromMe false",
+				key, message.to, target.group, target.participant)
+		}
+	}
+}
+
+func TestSendReaction_InferredLIDParticipantRequiresUnambiguousMapping(t *testing.T) {
+	const (
+		group = "120363025246125487@g.us"
+		pn    = "447700900002"
+	)
+	for _, tc := range []struct {
+		name string
+		lids *fakeLIDStore
+	}{
+		{name: "missing mapping", lids: &fakeLIDStore{}},
+		{
+			name: "ambiguous mappings",
+			lids: &fakeLIDStore{
+				byPN: map[types.JID]types.JID{
+					types.NewJID(pn, types.DefaultUserServer):             types.NewJID("11111111", types.HiddenUserServer),
+					types.NewJID("447700900099", types.DefaultUserServer): types.NewJID(pn, types.HiddenUserServer),
+				},
+				byLID: map[types.JID]types.JID{
+					types.NewJID("11111111", types.HiddenUserServer): types.NewJID(pn, types.DefaultUserServer),
+					types.NewJID(pn, types.HiddenUserServer):         types.NewJID("447700900099", types.DefaultUserServer),
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sent := newOfflinePairedClient(t, nil)
+			seedReactionMessage(t, c, "group-message", group, pn, false)
+			c.wa.Store.LIDs = tc.lids
+			c.groupInfo = func(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
+				return &types.GroupInfo{JID: jid, AddressingMode: types.AddressingModeLID}, nil
+			}
+
+			err := c.SendReaction(context.Background(), group, "group-message", "", "👍")
+			if err == nil || !strings.Contains(err.Error(), "pass sender_jid explicitly") {
+				t.Fatalf("SendReaction error = %v, want actionable mapping error", err)
+			}
+			if len(*sent) != 0 {
+				t.Fatalf("sent %d reactions despite unresolved participant", len(*sent))
+			}
+		})
+	}
+}
+
+func TestSendReaction_UsesMappedDirectChatAliasForCacheLookup(t *testing.T) {
+	const (
+		alias = "99887766@lid"
+		phone = "447700000001@s.whatsapp.net"
+	)
+	c, sent := newOfflinePairedClient(t, nil)
+	c.store = newTestStoreWithLIDMap(t, map[string]string{"99887766": "447700000001"})
+	seedReactionMessage(t, c, "direct-message", phone, "447700000001", false)
+
+	if err := c.SendReaction(context.Background(), alias, "direct-message", "", "👍"); err != nil {
+		t.Fatalf("SendReaction: %v", err)
+	}
+	key := (*sent)[0].msg.GetReactionMessage().GetKey()
+	if (*sent)[0].to.String() != alias || key.GetRemoteJID() != alias || key.GetFromMe() {
+		t.Errorf("reaction sent to %s with key %+v, want outbound chat %s and an incoming target", (*sent)[0].to, key, alias)
+	}
+}
+
+func TestSendReaction_ExplicitSenderTakesPrecedence(t *testing.T) {
+	const group = "120363025246125486@g.us"
+	c, sent := newOfflinePairedClient(t, nil)
+	seedReactionMessage(t, c, "cached-message", group, "447700000001", false)
+	if err := c.SendReaction(context.Background(), group, "cached-message", "447700000099", "👍"); err != nil {
+		t.Fatalf("SendReaction: %v", err)
+	}
+	key := (*sent)[0].msg.GetReactionMessage().GetKey()
+	if key.GetFromMe() || key.GetParticipant() != "447700000099@s.whatsapp.net" {
+		t.Errorf("explicit sender reaction key = %+v, want participant 447700000099@s.whatsapp.net and fromMe false", key)
+	}
+}
+
+func TestSendReaction_InferredOwnGroupMessageKeepsFromMe(t *testing.T) {
+	const group = "120363025246125486@g.us"
+	c, sent := newOfflinePairedClient(t, nil)
+	seedReactionMessage(t, c, "own-message", group, "447700000010", true)
+	if err := c.SendReaction(context.Background(), group, "own-message", "", "👍"); err != nil {
+		t.Fatalf("SendReaction: %v", err)
+	}
+	key := (*sent)[0].msg.GetReactionMessage().GetKey()
+	if !key.GetFromMe() || key.GetParticipant() != "" {
+		t.Errorf("own-message reaction key = %+v, want fromMe true with no participant", key)
 	}
 }
 
@@ -234,6 +411,9 @@ func TestSendPollVote_GoesThroughRateLimiter(t *testing.T) {
 	}, nil, nil, nil, 0); err != nil {
 		t.Fatalf("StoreMessage: %v", err)
 	}
+	if err := c.store.StorePollMetadata(ctx, "POLL-1", chat, []string{"Yes", "No"}); err != nil {
+		t.Fatal(err)
+	}
 	// Message secrets belong to a saved device row.
 	c.wa.Store.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
 	if err := c.wa.Store.Save(ctx); err != nil {
@@ -252,6 +432,77 @@ func TestSendPollVote_GoesThroughRateLimiter(t *testing.T) {
 	}
 }
 
+func TestSendPollVote_SelfCreatedPollSetsFromMeAndUpdatesLocalTally(t *testing.T) {
+	c, sent := newOfflinePairedClient(t, nil)
+	ctx := context.Background()
+	const chat = "447700000001@s.whatsapp.net"
+
+	c.waClient().Store.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details:             []byte{},
+		AccountSignature:    make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32),
+		DeviceSignature:     make([]byte, 64),
+	}
+	if err := c.waClient().Store.Save(ctx); err != nil {
+		t.Fatalf("save device: %v", err)
+	}
+
+	// Send a poll ourselves so messages.is_from_me = 1 and poll metadata exists.
+	pollRes := c.SendPoll(ctx, chat, "Lunch?", []string{"Yes", "No"}, 1)
+	if !pollRes.Success {
+		t.Fatalf("SendPoll failed: %s", pollRes.Message)
+	}
+	chatJID, err := types.ParseJID(chat)
+	if err != nil {
+		t.Fatalf("ParseJID: %v", err)
+	}
+	ownSender := c.waClient().Store.ID.ToNonAD()
+	if err := c.waClient().Store.MsgSecrets.PutMessageSecret(ctx, chatJID, ownSender, pollRes.ID, make([]byte, 32)); err != nil {
+		t.Fatalf("PutMessageSecret: %v", err)
+	}
+
+	for _, selections := range [][]string{{"Other"}, {"Yes", "Yes"}, {"Yes", "No"}} {
+		if res := c.SendPollVote(ctx, chat, pollRes.ID, selections); res.Success || len(*sent) != 1 {
+			t.Fatalf("invalid vote was sent for selections %v: %+v", selections, res)
+		}
+	}
+	voteRes := c.SendPollVote(ctx, chat, pollRes.ID, []string{"Yes"})
+	if !voteRes.Success {
+		t.Fatalf("SendPollVote failed: %s", voteRes.Message)
+	}
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d messages, want 2 (poll + vote)", len(*sent))
+	}
+	voteMsg := (*sent)[1].msg.GetPollUpdateMessage()
+	if voteMsg == nil {
+		t.Fatalf("second sent message is not a PollUpdateMessage")
+	}
+	if !voteMsg.GetPollCreationMessageKey().GetFromMe() {
+		t.Errorf("PollCreationMessageKey.FromMe = false, want true for self-created poll")
+	}
+
+	results, err := c.GetPollResults(ctx, chat, pollRes.ID)
+	if err != nil {
+		t.Fatalf("GetPollResults: %v", err)
+	}
+	if results.Tally["Yes"] != 1 || results.Tally["No"] != 0 {
+		t.Errorf("tally after SendPollVote = %+v, want Yes=1 No=0", results.Tally)
+	}
+
+	// Re-casting replaces the previous vote in the local tally.
+	recastRes := c.SendPollVote(ctx, chat, pollRes.ID, []string{"No"})
+	if !recastRes.Success {
+		t.Fatalf("second SendPollVote failed: %s", recastRes.Message)
+	}
+	results, err = c.GetPollResults(ctx, chat, pollRes.ID)
+	if err != nil {
+		t.Fatalf("GetPollResults after recast: %v", err)
+	}
+	if results.Tally["Yes"] != 0 || results.Tally["No"] != 1 {
+		t.Errorf("tally after recast = %+v, want Yes=0 No=1", results.Tally)
+	}
+}
+
 func TestSendContactCard_GoesThroughRateLimiter(t *testing.T) {
 	c, sent := newOfflinePairedClient(t, ratelimit.New(ratelimit.DefaultConfig()))
 	assertRateLimited(t, sent, func(ctx context.Context) SendResult {
@@ -259,5 +510,81 @@ func TestSendContactCard_GoesThroughRateLimiter(t *testing.T) {
 	})
 	if got := (*sent)[0].msg.GetContactMessage().GetDisplayName(); got != "Alex Example" {
 		t.Errorf("contact card display name = %q, want %q", got, "Alex Example")
+	}
+}
+
+func TestSendPollVoteUsesVerifiedLIDWireIdentity(t *testing.T) {
+	ctx := context.Background()
+	peerPN := types.NewJID("447700000001", types.DefaultUserServer)
+	peerLID := types.NewJID("99887766", types.HiddenUserServer)
+	group := types.NewJID("120363025246125486", types.GroupServer)
+
+	for _, tc := range []struct {
+		name                    string
+		requested, wire, cached types.JID
+		sender                  types.JID
+		currentMode             types.AddressingMode
+		wantParticipant         string
+	}{
+		{name: "direct LID", requested: peerLID, wire: peerLID, cached: peerPN, sender: peerLID},
+		{name: "direct phone alias", requested: peerPN, wire: peerLID, cached: peerPN, sender: peerLID},
+		{name: "LID group", requested: group, wire: group, cached: group, sender: peerLID, currentMode: types.AddressingModeLID, wantParticipant: peerLID.String()},
+		{name: "historical phone poll in LID group", requested: group, wire: group, cached: group, sender: peerPN, currentMode: types.AddressingModeLID, wantParticipant: peerPN.String()},
+		{name: "historical LID poll in phone group", requested: group, wire: group, cached: group, sender: peerLID, currentMode: types.AddressingModePN, wantParticipant: peerLID.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sent := newOfflinePairedClient(t, nil)
+			device := c.waClient().Store
+			device.LID = types.NewJID("99887777", types.HiddenUserServer)
+			device.Account = &waAdv.ADVSignedDeviceIdentity{
+				Details:             []byte{},
+				AccountSignature:    make([]byte, 64),
+				AccountSignatureKey: make([]byte, 32),
+				DeviceSignature:     make([]byte, 64),
+			}
+			if err := device.Save(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := device.LIDs.PutLIDMapping(ctx, peerLID, peerPN); err != nil {
+				t.Fatal(err)
+			}
+			c.groupInfo = func(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
+				return &types.GroupInfo{JID: jid, AddressingMode: tc.currentMode}, nil
+			}
+			const pollID = "POLL-LID"
+			seedReactionMessage(t, c, pollID, tc.cached.String(), peerPN.User, false)
+			if err := c.store.StorePollMetadata(ctx, pollID, tc.cached.String(), []string{"Yes", "No"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := device.MsgSecrets.PutMessageSecret(ctx, tc.wire, tc.sender, pollID, make([]byte, 32)); err != nil {
+				t.Fatal(err)
+			}
+
+			res := c.SendPollVote(ctx, tc.requested.String(), pollID, []string{"Yes"})
+			if !res.Success || len(*sent) != 1 {
+				t.Fatalf("vote not dispatched exactly once: %+v, sent %d", res, len(*sent))
+			}
+			delivery := (*sent)[0]
+			key := delivery.msg.GetPollUpdateMessage().GetPollCreationMessageKey()
+			if key == nil || delivery.to != tc.wire || key.GetRemoteJID() != tc.wire.String() ||
+				key.GetParticipant() != tc.wantParticipant || key.GetFromMe() {
+				t.Fatalf("wrong wire identity: target %s, key %v", delivery.to, key)
+			}
+			results, err := c.GetPollResults(ctx, tc.cached.String(), pollID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if results.Tally["Yes"] != 1 {
+				t.Fatalf("cached tally = %v, want Yes=1", results.Tally)
+			}
+			if tc.requested == peerPN {
+				if err := device.MsgSecrets.PutMessageSecret(ctx, peerPN, peerPN, pollID, make([]byte, 32)); err != nil {
+					t.Fatal(err)
+				}
+				if res := c.SendPollVote(ctx, tc.requested.String(), pollID, []string{"No"}); res.Success || len(*sent) != 1 {
+					t.Fatalf("vote with conflicting stored identity was dispatched: %+v, sent %d", res, len(*sent))
+				}
+			}
+		})
 	}
 }
